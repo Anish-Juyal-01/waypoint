@@ -119,10 +119,10 @@ impl Host {
     fn on_hotkey(&self, app: &AppHandle, action: &str) {
         *self.shared.last_hotkey_at.lock().unwrap() = Some(Instant::now());
         if action == hotkey_actions::SHOW_WINDOW {
-            // Toggles: a focused window goes back to the tray.
+            // Toggles: a focused window goes back to the tray. Not close(): that quits when close_to_tray is off.
             match app.get_webview_window(MAIN) {
                 Some(w) if self.shared.focused.load(Ordering::Relaxed) => {
-                    let _ = w.close();
+                    let _ = w.destroy();
                 }
                 _ => show_window(app),
             }
