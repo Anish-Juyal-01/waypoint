@@ -108,7 +108,10 @@ export function ProfilePal({ name, active, box = 44, className }: { name: Critte
       controls.start({ y: [0, -10, 0, -3, 0], transition: { duration: 0.6, ease: "easeOut" } });
       const t = window.setTimeout(() => setCheering(false), 1300);
       wasActive.current = active;
-      return () => window.clearTimeout(t);
+      return () => {
+        window.clearTimeout(t);
+        setCheering(false); // the timer that would have ended it is gone
+      };
     }
     wasActive.current = active;
   }, [active, controls]);

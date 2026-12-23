@@ -116,7 +116,10 @@ export function NowPlayingCard({ flow }: { flow: Flow }) {
     if (gone && gone.state === "active") return;
     setCrying(true);
     const t = window.setTimeout(() => setCrying(false), 2600);
-    return () => window.clearTimeout(t);
+    return () => {
+      window.clearTimeout(t);
+      setCrying(false); // the timer that would have ended it is gone
+    };
     // Only a change of device matters here; the device list is read at that moment.
   }, [current?.id]);
 
