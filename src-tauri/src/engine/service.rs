@@ -275,8 +275,9 @@ impl Service {
                 }
             }
             hk::RESTORE_PRIORITY => match self.output.restore_priority(&mut self.core) {
+                None => self.osd(OsdMessage::error("Couldn't restore priority", "No ranked output is connected")),
                 Some(r) if !r.verified => self.osd(OsdMessage::error("Couldn't restore priority", r.message)),
-                _ => self.osd_for_current(AudioFlow::Render, "Priority restored"),
+                Some(_) => self.osd_for_current(AudioFlow::Render, "Priority restored"),
             },
             hk::TOGGLE_MIC_MUTE => {
                 let mic = self.input.current_default_id().map(str::to_string);

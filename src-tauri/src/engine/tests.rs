@@ -8,7 +8,7 @@ use crate::persistence::settings::{hotkey_actions as hk, AppSettings, SwitchMode
 
 use super::controller::{LOOP_LIMIT, LOOP_PAUSE};
 use super::testing::Harness;
-use super::types::OverrideSource;
+use super::types::{OverrideSource, ServiceEvent};
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -302,6 +302,17 @@ fn hotkeys_cycle_outputs_and_mute_the_mic() {
     assert!(h.audio.0.borrow().volumes["mic"].muted);
     h.svc().execute_hotkey(hk::CYCLE_MODE);
     assert_eq!(h.svc().core.settings.output.mode, SwitchMode::Strict);
+}
+
+#[test]
+fn restore_hotkey_shows_an_error_when_no_ranked_output_is_connected() {
+    let mut h = Harness::new();
+    h.buds("buds", false);
+    h.start(SwitchMode::Balanced, &["buds"]);
+    h.svc().drain_events();
+    h.svc().execute_hotkey(hk::RESTORE_PRIORITY);
+    let shown: Vec<_> = h.svc().drain_events().into_iter().filter_map(|e| if let ServiceEvent::Osd(m) = e { Some(m) } else { None }).collect();
+    assert!(matches!(&shown[..], [m] if m.is_error), "{shown:?}");
 }
 
 #[test]
