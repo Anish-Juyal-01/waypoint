@@ -33,34 +33,38 @@ struct TaskInfo {
 
 pub struct StartupManager {
     name: String,
+    /// Where old versions registered themselves; tests use a scratch key.
+    run_key: String,
     exe: PathBuf,
     cached: Option<(Instant, Option<TaskInfo>)>,
 }
 
 impl StartupManager {
     pub fn new() -> Self {
-        Self { name: "Waypoint".into(), exe: std::env::current_exe().unwrap_or_default(), cached: None }
+        Self { name: "Waypoint".into(), run_key: RUN_KEY.into(), exe: std::env::current_exe().unwrap_or_default(), cached: None }
     }
 
     /// Upgrades older registrations: a Run entry (from 1.1.x, or named "EchoLock") that starts this executable or one
     /// that no longer exists becomes a sign-in task for this executable. Entries for another existing program stay.
     pub fn migrate_legacy_entry(&mut self) -> bool {
-        let mut wanted = false;
+        let mut old = Vec::new();
         for value in [self.name.clone(), LEGACY_VALUE_NAME.to_string()] {
-            let Some(command) = read_run_command(&value) else { continue };
+            let Some(command) = read_run_command(&self.run_key, &value) else { continue };
             if let Some(exe) = extract_executable(&command) {
                 if Path::new(&exe).exists() && !same_path(&exe, &self.exe) {
                     continue;
                 }
             }
-            remove_run_entry(&value);
-            wanted = true;
+            old.push(value);
         }
-        if wanted && self.read_task().is_none() {
-            let _ = self.create_task();
+        // The old entries go only once a task replaces them: until then they're what starts Waypoint.
+        if !old.is_empty() && (self.read_task().is_some() || self.create_task().is_ok()) {
+            for value in &old {
+                remove_run_entry(&self.run_key, value);
+            }
         }
         self.cached = None;
-        wanted
+        !old.is_empty()
     }
 
     fn read_task(&mut self) -> Option<TaskInfo> {
@@ -101,7 +105,11 @@ impl StartupManager {
 impl StartupRegistration for StartupManager {
     fn is_enabled(&mut self) -> bool {
         let exe = self.exe.clone();
-        self.read_task().is_some_and(|t| t.enabled && t.command.as_deref().is_some_and(|c| same_path(c, &exe)))
+        match self.read_task() {
+            Some(t) => t.enabled && t.command.as_deref().is_some_and(|c| same_path(c, &exe)),
+            // An old Run entry that couldn't be replaced by a task still starts Waypoint.
+            None => read_run_command(&self.run_key, &self.name).and_then(|c| extract_executable(&c)).is_some_and(|e| same_path(&e, &exe)),
+        }
     }
 
     fn foreign_command(&mut self) -> Option<String> {
@@ -109,14 +117,16 @@ impl StartupRegistration for StartupManager {
         if let Some(command) = self.read_task().and_then(|t| t.command) {
             return (!same_path(&command, &exe)).then_some(command);
         }
-        let run = read_run_command(&self.name)?;
+        let run = read_run_command(&self.run_key, &self.name)?;
         let points_here = extract_executable(&run).is_some_and(|e| same_path(&e, &exe));
         (!points_here).then_some(run)
     }
 
     fn set_enabled(&mut self, enabled: bool) -> Result<(), String> {
         let result = if enabled { self.create_task() } else { Ok(self.delete_task()) };
-        remove_run_entry(&self.name.clone());
+        if result.is_ok() {
+            remove_run_entry(&self.run_key, &self.name);
+        }
         self.cached = None;
         result
     }
@@ -206,10 +216,10 @@ fn wide(s: &str) -> HSTRING {
     HSTRING::from(s)
 }
 
-fn read_run_command(value: &str) -> Option<String> {
+fn read_run_command(key: &str, value: &str) -> Option<String> {
     unsafe {
         let mut size = 0u32;
-        let key = wide(RUN_KEY);
+        let key = wide(key);
         let name = wide(value);
         if RegGetValueW(HKEY_CURRENT_USER, &key, &name, RRF_RT_REG_SZ, None, None, Some(&mut size)).is_err() {
             return None;
@@ -221,10 +231,10 @@ fn read_run_command(value: &str) -> Option<String> {
     }
 }
 
-fn remove_run_entry(value: &str) {
+fn remove_run_entry(key: &str, value: &str) {
     unsafe {
         let name = wide(value);
-        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, &wide(RUN_KEY), PCWSTR(name.as_ptr()));
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, &wide(key), PCWSTR(name.as_ptr()));
         let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, &wide(APPROVED_KEY), PCWSTR(name.as_ptr()));
     }
 }
@@ -245,6 +255,8 @@ pub fn extract_executable(command: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::System::Registry::{RegDeleteTreeW, RegSetKeyValueW, REG_SZ};
+
     use super::*;
 
     #[test]
@@ -255,6 +267,30 @@ mod tests {
         assert!(t.enabled);
         let off = xml.replace("<Priority>5</Priority>\n    <Enabled>true</Enabled>", "<Priority>5</Priority>\n    <Enabled>false</Enabled>");
         assert!(!parse_task(&off).unwrap().enabled);
+    }
+
+    #[test]
+    fn a_failed_sign_in_task_keeps_the_old_startup_entry() {
+        let key = format!(r"Software\Waypoint-test-{}", std::process::id());
+        // Windows doesn't allow "|" in task names, so the task can never be created.
+        let mut m = StartupManager { name: "Waypoint|test".into(), run_key: key.clone(), exe: std::env::current_exe().unwrap(), cached: None };
+        let command = format!("\"{}\" {MINIMIZED_ARG}", m.exe.display());
+        let data = wide(&command);
+        unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &wide(&key), &wide(&m.name), REG_SZ.0, Some(data.as_ptr().cast()), (data.len() as u32 + 1) * 2).ok().unwrap() };
+
+        m.migrate_legacy_entry();
+        let after_upgrade = (read_run_command(&key, &m.name), m.is_enabled());
+        let turned_on = m.set_enabled(true);
+        let after_turning_on = read_run_command(&key, &m.name);
+        let turned_off = m.set_enabled(false);
+        let after_turning_off = (read_run_command(&key, &m.name), m.is_enabled());
+        let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &wide(&key)) };
+
+        assert_eq!(after_upgrade, (Some(command.clone()), true), "upgrading from 1.1.x");
+        assert!(turned_on.is_err());
+        assert_eq!(after_turning_on, Some(command), "turning Start with Windows on");
+        assert!(turned_off.is_ok());
+        assert_eq!(after_turning_off, (None, false), "turning Start with Windows off");
     }
 
     #[test]
