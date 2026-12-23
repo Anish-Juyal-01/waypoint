@@ -95,7 +95,7 @@ impl Core {
     pub fn save(&mut self) {
         if let Some(store) = &self.store {
             if let Err(e) = store.save(&mut self.settings) {
-                self.log.add(ActivityKind::Warning, "Couldn't save settings", Some(e.to_string()), None, None);
+                self.log(ActivityKind::Warning, "Couldn't save settings", Some(e.to_string()), None, None);
             }
         }
     }

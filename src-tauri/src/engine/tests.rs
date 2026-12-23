@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crate::audio::{AudioFlow, ConnectionType as C, DeviceKind};
 use crate::persistence::activity::ActivityKind;
-use crate::persistence::settings::{hotkey_actions as hk, AppSettings, SwitchMode};
+use crate::persistence::settings::{hotkey_actions as hk, AppSettings, SettingsStore, SwitchMode};
 
 use super::controller::{LOOP_LIMIT, LOOP_PAUSE};
 use super::testing::Harness;
@@ -313,6 +313,16 @@ fn restore_hotkey_shows_an_error_when_no_ranked_output_is_connected() {
     h.svc().execute_hotkey(hk::RESTORE_PRIORITY);
     let shown: Vec<_> = h.svc().drain_events().into_iter().filter_map(|e| if let ServiceEvent::Osd(m) = e { Some(m) } else { None }).collect();
     assert!(matches!(&shown[..], [m] if m.is_error), "{shown:?}");
+}
+
+#[test]
+fn a_failed_save_is_reported_to_the_open_window() {
+    let mut h = Harness::new();
+    let svc = h.start(SwitchMode::Off, &[]);
+    svc.core.store = Some(SettingsStore::new(std::env::temp_dir().join("waypoint-no-such-folder").join("settings.json")));
+    svc.drain_events();
+    svc.core.save();
+    assert!(svc.drain_events().iter().any(|e| matches!(e, ServiceEvent::ActivityAdded(a) if a.kind == ActivityKind::Warning)));
 }
 
 #[test]

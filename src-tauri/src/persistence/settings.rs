@@ -2,7 +2,9 @@
 //! camelCase strings), so a settings file from Waypoint 1.x loads unchanged.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
 use std::path::Path;
+use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
@@ -285,11 +287,13 @@ pub struct SettingsStore {
     file: std::path::PathBuf,
     /// Set when the settings file was unreadable and was moved aside.
     pub recovered_from_corruption: Option<String>,
+    /// Why the file on disk couldn't be loaded. While set, nothing is saved over it.
+    not_loaded: Option<std::io::Error>,
 }
 
 impl SettingsStore {
     pub fn new(file: impl AsRef<Path>) -> Self {
-        Self { file: file.as_ref().to_path_buf(), recovered_from_corruption: None }
+        Self { file: file.as_ref().to_path_buf(), recovered_from_corruption: None, not_loaded: None }
     }
 
     pub fn load(&mut self) -> AppSettings {
@@ -298,8 +302,16 @@ impl SettingsStore {
             s.normalize();
             s
         };
-        let Ok(text) = std::fs::read_to_string(&self.file) else { return fresh() };
-        match serde_json::from_str::<AppSettings>(text.trim_start_matches('\u{feff}')) {
+        let bytes = match self.read() {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                if e.kind() != ErrorKind::NotFound {
+                    self.not_loaded = Some(e);
+                }
+                return fresh();
+            }
+        };
+        match serde_json::from_slice::<AppSettings>(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)) {
             Ok(mut s) => {
                 s.normalize();
                 s
@@ -307,18 +319,38 @@ impl SettingsStore {
             Err(e) => {
                 // Keep the broken file for inspection and start fresh rather than fail at startup.
                 let backup = self.file.with_extension(format!("json.corrupt-{}", chrono::Local::now().format("%Y%m%d%H%M%S")));
-                let _ = std::fs::rename(&self.file, &backup);
-                self.recovered_from_corruption = Some(format!(
-                    "Settings file was unreadable ({e}); backed up to {}.",
-                    backup.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-                ));
+                match std::fs::rename(&self.file, &backup) {
+                    Ok(()) => {
+                        self.recovered_from_corruption = Some(format!(
+                            "Settings file was unreadable ({e}); backed up to {}.",
+                            backup.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                        ));
+                    }
+                    Err(e) => self.not_loaded = Some(e),
+                }
                 fresh()
             }
         }
     }
 
+    /// A virus scanner or backup tool can hold the file for a moment, so a failed read is retried for 2 seconds.
+    fn read(&self) -> std::io::Result<Vec<u8>> {
+        for _ in 0..20 {
+            match std::fs::read(&self.file) {
+                Err(e) if e.kind() != ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(100)),
+                result => return result,
+            }
+        }
+        std::fs::read(&self.file)
+    }
+
     pub fn save(&self, settings: &mut AppSettings) -> std::io::Result<()> {
         settings.sync_active_profile();
+        if let Some(e) = &self.not_loaded {
+            return Err(std::io::Error::other(format!(
+                "Your saved settings couldn't be opened, so Waypoint is using defaults and leaving that file alone. Restart Waypoint to try again. ({e})"
+            )));
+        }
         let temp = self.file.with_extension("json.tmp");
         let json = serde_json::to_string_pretty(settings).map_err(std::io::Error::other)?;
         std::fs::write(&temp, json)?;
@@ -390,23 +422,68 @@ mod tests {
         }
     }
 
-    #[test]
-    fn corrupt_file_is_backed_up_and_replaced() {
+    const SAVED: &[u8] = br#"{ "schemaVersion": 2, "output": { "mode": "strict", "priority": ["buds"], "excluded": [] } }"#;
+
+    /// A settings.json with these contents, in its own temporary folder.
+    fn settings_file(contents: &[u8]) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("waypoint-test-{}", new_profile_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("settings.json");
-        std::fs::write(&file, "{ not json").unwrap();
-        let mut store = SettingsStore::new(&file);
-        let s = store.load();
-        assert_eq!(s.profiles.len(), 1);
-        assert!(store.recovered_from_corruption.is_some());
-        assert!(std::fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().contains("corrupt")));
+        std::fs::write(&file, contents).unwrap();
+        file
+    }
 
-        let mut s = s;
-        s.output.priority.push("z".into());
-        store.save(&mut s).unwrap();
-        let mut again = SettingsStore::new(&file);
-        assert_eq!(again.load().output.priority, vec!["z"]);
-        let _ = std::fs::remove_dir_all(&dir);
+    /// Holds the file the way a virus scanner or backup tool can, until it's dropped. With `share` 0 nobody else can
+    /// open it; with 1 (FILE_SHARE_READ) it can be read but not moved.
+    fn lock(file: &Path, share: u32) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(share).open(file).unwrap()
+    }
+
+    #[test]
+    fn corrupt_file_is_backed_up_and_replaced() {
+        for contents in [b"{ not json".as_slice(), b"{ \"theme\": \"\xff\" }"] {
+            let file = settings_file(contents);
+            let dir = file.parent().unwrap();
+            let mut store = SettingsStore::new(&file);
+            let mut s = store.load();
+            assert_eq!(s.profiles.len(), 1);
+            assert!(store.recovered_from_corruption.is_some());
+            let backup = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).find(|p| p.to_string_lossy().contains("corrupt"));
+            assert_eq!(std::fs::read(backup.expect("a backup")).unwrap(), contents);
+
+            s.output.priority.push("z".into());
+            store.save(&mut s).unwrap();
+            assert_eq!(SettingsStore::new(&file).load().output.priority, vec!["z"]);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_loaded_or_backed_up_is_never_overwritten() {
+        for (contents, share) in [(SAVED, 0), (b"{ not json", 1)] {
+            let file = settings_file(contents);
+            let mut store = SettingsStore::new(&file);
+            let held = lock(&file, share);
+            let mut s = store.load();
+            drop(held);
+            let saved = store.save(&mut s);
+            assert!(std::fs::read(&file).unwrap() == contents, "{} was replaced", String::from_utf8_lossy(contents));
+            assert!(saved.is_err(), "the caller has to know the change wasn't saved");
+            let _ = std::fs::remove_dir_all(file.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_briefly_locked_file_is_still_read() {
+        let file = settings_file(SAVED);
+        let held = lock(&file, 0);
+        let unlock = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(held);
+        });
+        assert_eq!(SettingsStore::new(&file).load().output.priority, vec!["buds"]);
+        unlock.join().unwrap();
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 }

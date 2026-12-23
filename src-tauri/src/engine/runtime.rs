@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::audio::{AudioFlow, AudioNotification, AudioSystem, DefaultEndpoints, SwitchResult, VolumeInfo};
-use crate::persistence::activity::ActivityLog;
+use crate::persistence::activity::{ActivityKind, ActivityLog};
 use crate::persistence::settings::SettingsStore;
 use crate::persistence::AppPaths;
 
@@ -79,7 +79,10 @@ impl Runtime {
 
                 let mut store = SettingsStore::new(paths.settings_file());
                 let settings = store.load();
-                let log = ActivityLog::open(paths.activity_file());
+                let mut log = ActivityLog::open(paths.activity_file());
+                if let Some(message) = store.recovered_from_corruption.take() {
+                    log.add(ActivityKind::Warning, "Settings were reset", Some(message), None, None);
+                }
                 let timers = Timers::default();
                 let core = Core::new(audio, settings, log, Box::new(timers.clone()), Some(store));
                 let (startup, shortcut) = registrations();
